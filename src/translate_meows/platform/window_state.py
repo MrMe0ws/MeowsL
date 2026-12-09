@@ -1,6 +1,8 @@
-"""Сохранение размера и позиции popup между сессиями."""
+"""Сохранение размера и позиции окон между сессиями."""
 
-from PyQt6.QtCore import QByteArray, QSettings, QRect
+from typing import Optional
+
+from PyQt6.QtCore import QSettings, QRect
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QWidget
 
@@ -9,27 +11,51 @@ from translate_meows.config import (
     POPUP_HEIGHT,
     POPUP_WIDTH,
     SETTINGS_APP,
-    SETTINGS_KEY_POPUP_GEOMETRY,
     SETTINGS_ORG,
 )
 
 
-def load_popup_geometry(widget: QWidget) -> bool:
-    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
-    raw = settings.value(SETTINGS_KEY_POPUP_GEOMETRY)
-    if not isinstance(raw, QByteArray) or raw.isEmpty():
-        return False
-    if not widget.restoreGeometry(raw):
-        return False
-    if widget.size().isEmpty():
-        return False
-    return True
+# Сколько окна должно быть видно на каком-нибудь экране, чтобы позицию
+# считать годной. Иначе (монитор отключён) — центр основного экрана.
+_MIN_VISIBLE_W = 120
+_MIN_VISIBLE_H = 60
 
 
-def save_popup_geometry(widget: QWidget) -> None:
-    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
-    settings.setValue(SETTINGS_KEY_POPUP_GEOMETRY, widget.saveGeometry())
-    settings.sync()
+def _visible_on_some_screen(rect: QRect) -> bool:
+    for screen in QGuiApplication.screens():
+        part = screen.availableGeometry().intersected(rect)
+        if part.width() >= _MIN_VISIBLE_W and part.height() >= _MIN_VISIBLE_H:
+            return True
+    return False
+
+
+def load_window_rect(key: str) -> Optional[QRect]:
+    """Сохранённый прямоугольник окна (клиентская область) или None."""
+    raw = QSettings(SETTINGS_ORG, SETTINGS_APP).value(key)
+    if isinstance(raw, QRect) and raw.isValid() and not raw.isEmpty():
+        return QRect(raw)
+    return None
+
+
+def save_window_rect(key: str, widget: QWidget) -> None:
+    rect = widget.geometry()
+    if rect.isEmpty():
+        return
+    store = QSettings(SETTINGS_ORG, SETTINGS_APP)
+    store.setValue(key, rect)
+    store.sync()
+
+
+def apply_window_rect(widget: QWidget, rect: QRect) -> None:
+    """Ставит окно в rect; если та область сейчас не видна — только размер,
+    а окно в центр основного экрана."""
+    width = max(rect.width(), widget.minimumWidth())
+    height = max(rect.height(), widget.minimumHeight())
+    if _visible_on_some_screen(rect):
+        widget.setGeometry(rect.x(), rect.y(), width, height)
+        return
+    widget.resize(width, height)
+    center_on_screen(widget)
 
 
 def ensure_popup_on_screen(widget: QWidget) -> None:
@@ -59,8 +85,6 @@ def place_popup_near_rect(
     if anchor.isEmpty():
         center_popup_on_screen(widget)
         return
-
-    widget.resize(POPUP_WIDTH, POPUP_HEIGHT)
 
     screen = QGuiApplication.screenAt(anchor.center()) or QGuiApplication.primaryScreen()
     if screen is None:
@@ -96,12 +120,14 @@ def place_popup_near_rect(
 
 
 def center_popup_on_screen(widget: QWidget) -> None:
-    """Центрирует окно на доступной области экрана."""
+    """Размер по умолчанию и центр экрана."""
     widget.resize(POPUP_WIDTH, POPUP_HEIGHT)
+    center_on_screen(widget)
 
-    screen = QGuiApplication.screenAt(widget.frameGeometry().center())
-    if screen is None:
-        screen = QGuiApplication.primaryScreen()
+
+def center_on_screen(widget: QWidget) -> None:
+    """Центрирует окно на основном экране, не меняя размер."""
+    screen = QGuiApplication.primaryScreen()
     if screen is None:
         return
 

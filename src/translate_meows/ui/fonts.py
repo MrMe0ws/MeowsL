@@ -3,7 +3,7 @@
 from PyQt6.QtGui import QFont, QFontDatabase
 
 
-def app_font(size: int = 10) -> QFont:
+def app_font(size: float = 10) -> QFont:
     """Inter → Segoe UI Variable → Segoe UI → Roboto → системный."""
     families = set(QFontDatabase.families())
     for family in (
@@ -14,9 +14,11 @@ def app_font(size: int = 10) -> QFont:
         "Roboto",
     ):
         if family in families:
-            font = QFont(family, size)
+            font = QFont(family)
+            font.setPointSizeF(size)
             font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
             return font
-    font = QFont("Segoe UI", size)
+    font = QFont("Segoe UI")
+    font.setPointSizeF(size)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     return font

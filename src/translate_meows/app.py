@@ -85,6 +85,12 @@ class TranslatorApp:
         self._main_window.hotkeys_restart_requested.connect(self._hotkey.restart)
         self._main_window.translate_text_requested.connect(self._on_translate_text)
         self._main_window.quit_requested.connect(self._app.quit)
+        self._main_window.text_size_changed.connect(self._popup.apply_text_size)
+        self._main_window.ui_scale_changed.connect(self._popup.apply_ui_scale)
+        self._main_window.translator_window_requested.connect(self._popup.show_last)
+        self._popup.settings_requested.connect(
+            lambda: self._main_window.show_window("settings")
+        )
 
         self._app.aboutToQuit.connect(self._on_about_to_quit)
 

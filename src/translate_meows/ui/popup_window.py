@@ -2,8 +2,8 @@
 
 from typing import Optional
 
-from PyQt6.QtCore import QEvent, QObject, QTimer, Qt, QRect
-from PyQt6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PyQt6.QtCore import QEvent, QObject, QTimer, Qt, QRect, pyqtSignal
+from PyQt6.QtGui import QFont, QGuiApplication, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -20,21 +20,23 @@ from translate_meows.config import (
     POPUP_MIN_WIDTH,
     POPUP_WIDTH,
     SETTINGS_GEOMETRY_SAVE_MS,
+    SETTINGS_KEY_POPUP_RECT,
     WINDOW_MARGIN,
 )
 from translate_meows.platform.window_state import (
+    apply_window_rect,
     center_popup_on_screen,
     ensure_popup_on_screen,
-    load_popup_geometry,
+    load_window_rect,
     place_popup_near_rect,
-    save_popup_geometry,
+    save_window_rect,
 )
 from translate_meows.services import history
 from translate_meows.services.translation_runner import TranslationRunner
 from translate_meows.services.translator import resolve_direction
 from translate_meows.ui.fonts import app_font
 from translate_meows.ui.icons import app_icon
-from translate_meows.ui.styles import POPUP_STYLESHEET
+from translate_meows.ui.styles import POPUP_STYLESHEET, scaled
 from translate_meows.ui.widgets.frameless_resize import FramelessResizeMixin
 from translate_meows.ui.widgets.text_panel import TextPanel
 from translate_meows.ui.widgets.title_bar import TitleBar
@@ -87,6 +89,8 @@ class PopupDismissFilter(QObject):
 class TranslationPopup(FramelessResizeMixin, QWidget):
     """Frameless popup: скруглённая плашка, ресайз со всех сторон."""
 
+    settings_requested = pyqtSignal()
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._init_frameless_resize()
@@ -101,8 +105,11 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
         self._direction_locked = False
         self._dismiss_filter = PopupDismissFilter(self)
         self._app: Optional[QGuiApplication] = None
-        self._has_saved_geometry = False
-        self._geometry_restored = False
+        # Геометрия, которую окно получило от нас при последнем показе.
+        # None — окно в этой сессии ещё не показывалось: сохранять нечего,
+        # иначе дефолтные 0,0 затрут позицию пользователя (выход при
+        # выключении ПК, когда popup ни разу не открывали).
+        self._placed_rect: Optional[QRect] = None
 
         self._build_ui()
         self._setup_geometry_persistence()
@@ -129,6 +136,12 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
 
         title_bar = TitleBar(self, container, font=font)
 
+        settings_btn = QPushButton("⚙︎")
+        settings_btn.setObjectName("headerBtn")
+        settings_btn.setToolTip("Настройки")
+        settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        settings_btn.clicked.connect(self._open_settings)
+
         swap_btn = QPushButton("⇄")
         swap_btn.setObjectName("headerBtn")
         swap_btn.setToolTip("Поменять тексты и направление перевода")
@@ -143,6 +156,7 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
         header = QHBoxLayout()
         header.setContentsMargins(8, 4, 6, 0)
         header.setSpacing(2)
+        header.addWidget(settings_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(title_bar, stretch=1)
         header.addWidget(swap_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -188,10 +202,26 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
         root.setContentsMargins(WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN)
         root.addWidget(container)
 
-        self.setStyleSheet(POPUP_STYLESHEET)
+        self.apply_text_size(user_settings.text_size())
+        self.apply_ui_scale(user_settings.ui_scale())
         self._input.textChanged.connect(self._on_text_changed)
         if not self.uses_native_resize():
             self._install_resize_event_filters()
+
+    def apply_text_size(self, points: int) -> None:
+        """Размер шрифта в полях исходного текста и перевода."""
+        for editor in (self._input, self._output):
+            font = QFont(editor.font())
+            font.setPointSizeF(float(points))
+            editor.setFont(font)
+            editor.document().setDefaultFont(font)
+
+    def apply_ui_scale(self, percent: int) -> None:
+        self.setStyleSheet(scaled(POPUP_STYLESHEET, percent))
+
+    def _open_settings(self) -> None:
+        self.hide()
+        self.settings_requested.emit()
 
     def _setup_geometry_persistence(self) -> None:
         self._geometry_save = QTimer(self)
@@ -199,28 +229,31 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
         self._geometry_save.timeout.connect(self._persist_geometry)
 
     def _persist_geometry(self) -> None:
-        if not user_settings.remember_popup_geometry():
+        if self._placed_rect is None or not user_settings.remember_popup_geometry():
             return
-        save_popup_geometry(self)
+        rect = self.geometry()
+        if rect == self._placed_rect:
+            return
+        save_window_rect(SETTINGS_KEY_POPUP_RECT, self)
+        self._placed_rect = rect
 
     def _schedule_geometry_save(self) -> None:
         self._geometry_save.start(SETTINGS_GEOMETRY_SAVE_MS)
 
     def _restore_or_default_geometry(self) -> None:
+        """Размер и позиция до показа: сохранённые или по умолчанию."""
         if not user_settings.remember_popup_geometry():
-            self._has_saved_geometry = False
-            self.resize(POPUP_WIDTH, POPUP_HEIGHT)
             center_popup_on_screen(self)
             return
 
-        if self._geometry_restored:
+        if self._placed_rect is not None:
+            # Окно уже показывалось — геометрия в памяти актуальна.
             ensure_popup_on_screen(self)
             return
 
-        self._geometry_restored = True
-        self._has_saved_geometry = load_popup_geometry(self)
-        if self._has_saved_geometry:
-            ensure_popup_on_screen(self)
+        saved = load_window_rect(SETTINGS_KEY_POPUP_RECT)
+        if saved is not None:
+            apply_window_rect(self, saved)
         else:
             center_popup_on_screen(self)
 
@@ -348,10 +381,7 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
     ) -> None:
         """Показать окно и при необходимости запустить перевод."""
         self._reset_session()
-        if anchor_rect is not None:
-            self.resize(POPUP_WIDTH, POPUP_HEIGHT)
-        else:
-            self._restore_or_default_geometry()
+        self._restore_or_default_geometry()
 
         self._input.blockSignals(True)
         self._input.setPlainText(text)
@@ -365,11 +395,20 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
 
         self.show()
         if anchor_rect is not None:
+            # Размер пользователя сохраняем, двигаем только к выделению.
             place_popup_near_rect(self, anchor_rect)
-            ensure_popup_on_screen(self)
-        elif not self._has_saved_geometry:
-            center_popup_on_screen(self)
-            ensure_popup_on_screen(self)
+        ensure_popup_on_screen(self)
+        self._placed_rect = self.geometry()
+        self.raise_()
+        self.activateWindow()
+        self._input.setFocus()
+
+    def show_last(self) -> None:
+        """Показать окно перевода с тем, что в нём было, без нового перевода."""
+        self._restore_or_default_geometry()
+        self.show()
+        ensure_popup_on_screen(self)
+        self._placed_rect = self.geometry()
         self.raise_()
         self.activateWindow()
         self._input.setFocus()
@@ -424,9 +463,10 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
         if not text:
             self._request_id += 1
             self._output.clear()
-            if not self._direction_locked:
-                self._source_lang = None
-                self._target_lang = None
+            # Поле очищено — дальше снова определяем язык по новому тексту.
+            self._direction_locked = False
+            self._source_lang = None
+            self._target_lang = None
             self._update_lang_labels()
             return
 
@@ -507,6 +547,10 @@ class TranslationPopup(FramelessResizeMixin, QWidget):
             return
         self._output.setPlainText(result)
         self._update_lang_labels()
+        if result and user_settings.auto_copy():
+            clipboard = QGuiApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(result)
 
     def _on_translation_error(self, message: str, request_id: int) -> None:
         if request_id != self._request_id:

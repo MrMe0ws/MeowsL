@@ -121,3 +121,25 @@ def probe_translator(parent: QObject) -> ProbeSignals:
     signals = ProbeSignals(parent)
     QThreadPool.globalInstance().start(TranslatorProbe(signals))
     return signals
+
+
+class _ServicesProbe(QRunnable):
+    def __init__(self, signals: "ProbeSignals") -> None:
+        super().__init__()
+        self._signals = signals
+
+    def run(self) -> None:
+        from translate_meows.services.translator import probe_providers
+
+        try:
+            results = probe_providers()
+        except Exception:
+            results = []
+        self._signals.done.emit(results)
+
+
+def probe_translation_services(parent: QObject) -> ProbeSignals:
+    """Проверяет все сервисы перевода; done отдаёт [(id, мс|None, ошибка)]."""
+    signals = ProbeSignals(parent)
+    QThreadPool.globalInstance().start(_ServicesProbe(signals))
+    return signals

@@ -23,7 +23,6 @@ a = Analysis(
         "PyQt6.QtCore",
         "PyQt6.QtGui",
         "PyQt6.QtWidgets",
-        "deep_translator",
         "requests",
         "bs4",
         "keyboard",

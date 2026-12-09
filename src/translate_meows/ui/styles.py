@@ -1,5 +1,20 @@
 """QSS-стили для UI."""
 
+import re
+
+_FONT_SIZE_RE = re.compile(r"font-size:\s*(\d+)px")
+
+
+def scaled(stylesheet: str, percent: int) -> str:
+    """Масштабирует все font-size в QSS на percent %."""
+    if percent == 100:
+        return stylesheet
+    return _FONT_SIZE_RE.sub(
+        lambda m: f"font-size: {max(1, round(int(m.group(1)) * percent / 100))}px",
+        stylesheet,
+    )
+
+
 POPUP_STYLESHEET = """
 TranslationPopup {
     background: transparent;
@@ -436,6 +451,18 @@ QComboBox QAbstractItemView {
 }
 
 /* --- подвал --- */
+QLineEdit {
+    color: #f2f2f4;
+    background-color: #232326;
+    border: 1px solid #2e2e32;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    selection-background-color: #3d5a80;
+}
+QLineEdit:focus {
+    border-color: #3d5a80;
+}
 #mainFooter {
     background: transparent;
     border-top: 1px solid #2e2e32;

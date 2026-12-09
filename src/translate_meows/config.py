@@ -2,13 +2,24 @@
 
 APP_NAME = "Translate Meows"
 APP_DISPLAY_NAME = "MeowsL"
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 
 # Перевод
 DEBOUNCE_MS = 600
 MAX_DETECT_LENGTH = 500
 MAX_TRANSLATE_CHARS = 5000
 TRANSLATE_TIMEOUT_S = 15
+# Таймауты одного сервиса: (соединение, ответ). Долго ждать нет смысла —
+# пока один сервис молчит, уже спрашиваем следующий.
+PROVIDER_TIMEOUT_S = (3.05, 7)
+# Через сколько секунд без ответа параллельно спрашивать следующий сервис
+HEDGE_DELAY_S = 1.2
+TRANSLATION_CACHE_SIZE = 200
+GOOGLE_TRANSLATE_DICT_URL = "https://clients5.google.com/translate_a/t"
+MYMEMORY_API_URL = "https://api.mymemory.translated.net/get"
+MYMEMORY_MAX_CHARS = 500
+DEEPL_FREE_URL = "https://api-free.deepl.com/v2/translate"
+DEEPL_PRO_URL = "https://api.deepl.com/v2/translate"
 GOOGLE_TRANSLATE_MOBILE_URL = "https://translate.google.com/m"
 GOOGLE_TRANSLATE_GTX_URL = "https://translate.googleapis.com/translate_a/single"
 GOOGLE_TRANSLATE_HEADERS = {
@@ -52,7 +63,6 @@ RESIZE_CORNER = 20
 # QSettings
 SETTINGS_ORG = "MeowsLate"
 SETTINGS_APP = "TranslateMeows"
-SETTINGS_KEY_POPUP_GEOMETRY = "popup/geometry"
 SETTINGS_KEY_AUTOSTART = "autostart/enabled"
 SETTINGS_GEOMETRY_SAVE_MS = 300
 FIELD_PADDING = 14
@@ -75,10 +85,11 @@ MAIN_FOOTER_HEIGHT = 44
 TRAY_ARG = "--tray"
 
 # Настройки (QSettings)
-SETTINGS_KEY_MAIN_GEOMETRY = "main/geometry"
 SETTINGS_KEY_SHOW_ON_START = "startup/show_window"
 SETTINGS_KEY_HISTORY_ENABLED = "history/enabled"
-SETTINGS_KEY_LANG_PAIR = "translate/pair"
+# Новый ключ: старый "translate/pair" часто оставался en:ru и выключал
+# автоопределение незаметно для пользователя — с 0.6.0 все стартуют с «Авто».
+SETTINGS_KEY_LANG_PAIR = "translate/direction"
 SETTINGS_KEY_DEBOUNCE = "translate/debounce_ms"
 SETTINGS_KEY_AUTO_TRANSLATE = "translate/auto"
 SETTINGS_KEY_OCR_LANG = "ocr/language"
@@ -87,14 +98,45 @@ SETTINGS_KEY_REMEMBER_GEOMETRY = "popup/remember_geometry"
 SETTINGS_KEY_CLOSE_ON_BLUR = "popup/close_on_blur"
 SETTINGS_KEY_CAPTURE_SCAN = "hotkey/capture_scan_code"
 SETTINGS_KEY_CAPTURE_LABEL = "hotkey/capture_label"
+SETTINGS_KEY_PROVIDER = "translate/provider"
+SETTINGS_KEY_HEDGE = "translate/hedge"
+SETTINGS_KEY_DEEPL_KEY = "translate/deepl_key"
+SETTINGS_KEY_AUTO_COPY = "translate/auto_copy"
+SETTINGS_KEY_TEXT_SIZE = "ui/text_size"
+SETTINGS_KEY_UI_SCALE = "ui/scale"
+# Геометрия окон в виде QRect (устойчивее, чем blob saveGeometry)
+SETTINGS_KEY_MAIN_RECT = "main/rect"
+SETTINGS_KEY_POPUP_RECT = "popup/rect"
 
 # Языковая пара
 LANG_PAIR_AUTO = "auto"
 LANG_PAIR_CHOICES = (
-    (LANG_PAIR_AUTO, "Русский ⇄ English"),
-    ("ru:en", "Русский → English"),
-    ("en:ru", "English → Русский"),
+    (LANG_PAIR_AUTO, "Авто: Русский ⇄ English"),
+    ("ru:en", "Всегда Русский → English"),
+    ("en:ru", "Всегда English → Русский"),
 )
+
+# Сервисы перевода: id → подпись. Порядок — порядок резервирования.
+PROVIDER_GOOGLE = "google"
+PROVIDER_GOOGLE_DICT = "google_dict"
+PROVIDER_DEEPL = "deepl"
+PROVIDER_MYMEMORY = "mymemory"
+PROVIDER_GOOGLE_WEB = "google_web"
+PROVIDER_CHOICES = (
+    (PROVIDER_GOOGLE, "Google"),
+    (PROVIDER_GOOGLE_DICT, "Google (словарь)"),
+    (PROVIDER_DEEPL, "DeepL (нужен ключ)"),
+    (PROVIDER_MYMEMORY, "MyMemory"),
+    (PROVIDER_GOOGLE_WEB, "Google (веб)"),
+)
+
+# Размер текста в окне перевода, pt
+TEXT_SIZE_DEFAULT = 10
+TEXT_SIZE_CHOICES = (9, 10, 11, 12, 13, 14, 16, 18, 20)
+
+# Масштаб шрифтов интерфейса, %
+UI_SCALE_DEFAULT = 100
+UI_SCALE_CHOICES = (100, 110, 125)
 
 # Задержка перед переводом
 DEBOUNCE_CHOICES = (300, 600, 1000)

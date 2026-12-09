@@ -2,12 +2,13 @@
 
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QByteArray, QEvent, QObject, QTimer, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QRect, QTimer, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QPainter
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -32,18 +33,28 @@ from translate_meows.config import (
     MAIN_RAIL_WIDTH,
     MAIN_WIDTH,
     OCR_LANG_CHOICES,
+    PROVIDER_CHOICES,
+    PROVIDER_DEEPL,
     SETTINGS_GEOMETRY_SAVE_MS,
-    SETTINGS_KEY_MAIN_GEOMETRY,
+    SETTINGS_KEY_MAIN_RECT,
+    TEXT_SIZE_CHOICES,
+    UI_SCALE_CHOICES,
     WINDOW_MARGIN,
 )
 from translate_meows.platform import autostart
 from translate_meows.platform.elevate import relaunch_as_admin
 from translate_meows.platform.sound import play_notification
+from translate_meows.platform.window_state import (
+    apply_window_rect,
+    center_on_screen,
+    load_window_rect,
+    save_window_rect,
+)
 from translate_meows.services import diagnostics, history, updates
 from translate_meows.ui.fonts import app_font
 from translate_meows.ui.icons import app_icon, logo_pixmap
 from translate_meows.ui.key_capture_dialog import KeyCaptureDialog
-from translate_meows.ui.styles import MAIN_WINDOW_STYLESHEET
+from translate_meows.ui.styles import MAIN_WINDOW_STYLESHEET, scaled
 from translate_meows.ui.widgets.combo import ArrowComboBox
 from translate_meows.ui.widgets.frameless_resize import FramelessResizeMixin
 from translate_meows.ui.widgets.rows import (
@@ -181,6 +192,9 @@ class MainWindow(FramelessResizeMixin, QWidget):
     hotkeys_restart_requested = pyqtSignal()
     translate_text_requested = pyqtSignal(str)
     quit_requested = pyqtSignal()
+    translator_window_requested = pyqtSignal()
+    text_size_changed = pyqtSignal(int)
+    ui_scale_changed = pyqtSignal(int)
 
     _PANES = (
         ("home", "Главная"),
@@ -197,7 +211,10 @@ class MainWindow(FramelessResizeMixin, QWidget):
         self._font = app_font(10)
         self._pane_index: dict[str, int] = {}
         self._nav_buttons: dict[str, QPushButton] = {}
-        self._geometry_restored = False
+        # Геометрия, выставленная нами при первом показе. None — окно в этой
+        # сессии не показывалось (автозапуск в трей): тогда при выходе ничего
+        # не сохраняем, иначе позиция пользователя затрётся дефолтной.
+        self._placed_rect: Optional[QRect] = None
         self._translator_check: Optional[diagnostics.Check] = None
 
         self._build_ui()
@@ -248,11 +265,17 @@ class MainWindow(FramelessResizeMixin, QWidget):
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(lambda: self._toast.setVisible(False))
 
-        self.setStyleSheet(MAIN_WINDOW_STYLESHEET)
+        self.apply_ui_scale(user_settings.ui_scale())
         self._select_pane("home")
 
     def _build_header(self, parent: QWidget) -> QHBoxLayout:
         title_bar = TitleBar(self, parent, font=self._font)
+
+        gear = QPushButton("⚙︎", parent)
+        gear.setObjectName("headerBtn")
+        gear.setToolTip("Настройки · из настроек — окно перевода")
+        gear.setCursor(Qt.CursorShape.PointingHandCursor)
+        gear.clicked.connect(self._on_gear_clicked)
 
         minimize = QPushButton("−", parent)
         minimize.setObjectName("headerBtn")
@@ -269,6 +292,7 @@ class MainWindow(FramelessResizeMixin, QWidget):
         header = QHBoxLayout()
         header.setContentsMargins(8, 4, 6, 0)
         header.setSpacing(2)
+        header.addWidget(gear, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(title_bar, 1)
         header.addWidget(minimize, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(close, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -606,7 +630,11 @@ class MainWindow(FramelessResizeMixin, QWidget):
         body.addWidget(self._section("Перевод"))
         translate = RowList()
 
-        pair_row = Row("Языковая пара", "Направление определяется автоматически")
+        pair_row = Row(
+            "Направление перевода",
+            "«Авто» — язык определяется по тексту: русский переводится"
+            " на английский, английский — на русский",
+        )
         self._pair_box = self._combo(
             list(LANG_PAIR_CHOICES), user_settings.lang_pair(), self._on_pair_changed
         )
@@ -633,7 +661,90 @@ class MainWindow(FramelessResizeMixin, QWidget):
         self._auto_switch.toggled_by_user.connect(self._on_auto_toggled)
         auto_row.add_control(self._auto_switch)
         translate.add(auto_row)
+
+        copy_row = Row(
+            "Копировать перевод автоматически",
+            "Готовый перевод сразу попадает в буфер обмена",
+        )
+        self._copy_switch = Switch(user_settings.auto_copy())
+        self._copy_switch.toggled_by_user.connect(self._on_auto_copy_toggled)
+        copy_row.add_control(self._copy_switch)
+        translate.add(copy_row)
         body.addWidget(translate)
+
+        body.addWidget(self._section("Сервисы перевода"))
+        services = RowList()
+
+        provider_row = Row(
+            "Основной сервис",
+            "Его спрашиваем первым, остальные — резерв",
+        )
+        self._provider_box = self._combo(
+            list(PROVIDER_CHOICES), user_settings.provider(), self._on_provider_changed
+        )
+        provider_row.add_control(self._provider_box)
+        services.add(provider_row)
+
+        hedge_row = Row(
+            "Параллельный резерв",
+            "Если сервис молчит дольше 1,2 с — сразу спрашиваем следующий,"
+            " берём первый ответ",
+        )
+        self._hedge_switch = Switch(user_settings.hedge_enabled())
+        self._hedge_switch.toggled_by_user.connect(self._on_hedge_toggled)
+        hedge_row.add_control(self._hedge_switch)
+        services.add(hedge_row)
+
+        deepl_row = Row(
+            "Ключ DeepL API",
+            "Необязательно. Бесплатный ключ (500 000 символов в месяц) —"
+            " на deepl.com/pro-api",
+        )
+        self._deepl_edit = QLineEdit(user_settings.deepl_key())
+        self._deepl_edit.setPlaceholderText("xxxxxxxx-…:fx")
+        self._deepl_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._deepl_edit.setFixedWidth(190)
+        self._deepl_edit.editingFinished.connect(self._on_deepl_key_edited)
+        deepl_row.add_control(self._deepl_edit)
+        services.add(deepl_row)
+
+        self._services_row = Row(
+            "Проверка сервисов",
+            "Время ответа каждого сервиса прямо сейчас",
+        )
+        self._services_button = small_button("Проверить")
+        self._services_button.clicked.connect(self._check_services)
+        self._services_row.add_control(self._services_button)
+        services.add(self._services_row)
+        body.addWidget(services)
+
+        body.addWidget(self._section("Внешний вид"))
+        look = RowList()
+
+        size_row = Row(
+            "Размер текста в окне перевода",
+            "Для исходного текста и перевода",
+        )
+        self._text_size_box = self._combo(
+            [(str(value), f"{value} pt") for value in TEXT_SIZE_CHOICES],
+            str(user_settings.text_size()),
+            self._on_text_size_changed,
+        )
+        size_row.add_control(self._text_size_box)
+        look.add(size_row)
+
+        scale_row = Row(
+            "Масштаб шрифтов интерфейса",
+            "Подписи, меню и кнопки в обоих окнах",
+        )
+        self._scale_box = self._combo(
+            [(str(value), f"{value} %") for value in UI_SCALE_CHOICES],
+            str(user_settings.ui_scale()),
+            self._on_ui_scale_changed,
+        )
+        scale_row.add_control(self._scale_box)
+        look.add(scale_row)
+        body.addWidget(look)
 
         body.addWidget(self._section("Перевод с экрана"))
         screen = RowList()
@@ -792,6 +903,8 @@ class MainWindow(FramelessResizeMixin, QWidget):
             user_settings.remember_popup_geometry()
         )
         self._blur_switch.set_checked_silently(user_settings.close_popup_on_blur())
+        self._copy_switch.set_checked_silently(user_settings.auto_copy())
+        self._hedge_switch.set_checked_silently(user_settings.hedge_enabled())
 
     def _refresh_capture_key_labels(self) -> None:
         label = user_settings.capture_label()
@@ -962,6 +1075,65 @@ class MainWindow(FramelessResizeMixin, QWidget):
     def _on_auto_toggled(self, enabled: bool) -> None:
         user_settings.set_auto_translate(enabled)
 
+    def _on_gear_clicked(self) -> None:
+        """Шестерёнка — переключатель: в настройки, а из настроек — в окно перевода."""
+        if self._stack.currentIndex() == self._pane_index.get("settings"):
+            self.hide()
+            self.translator_window_requested.emit()
+            return
+        self._select_pane("settings")
+
+    def _on_auto_copy_toggled(self, enabled: bool) -> None:
+        user_settings.set_auto_copy(enabled)
+
+    def _on_provider_changed(self, value: str) -> None:
+        user_settings.set_provider(value)
+        if value == PROVIDER_DEEPL and not user_settings.deepl_key():
+            self._toast_message("Укажите ключ DeepL — пока будет работать резерв")
+
+    def _on_hedge_toggled(self, enabled: bool) -> None:
+        user_settings.set_hedge_enabled(enabled)
+
+    def _on_deepl_key_edited(self) -> None:
+        key = self._deepl_edit.text().strip()
+        if key == user_settings.deepl_key():
+            return
+        user_settings.set_deepl_key(key)
+        self._toast_message("Ключ DeepL сохранён" if key else "Ключ DeepL удалён")
+
+    def _check_services(self) -> None:
+        self._services_button.setEnabled(False)
+        self._services_row.set_subtitle("Проверяю…")
+        diagnostics.probe_translation_services(self).done.connect(
+            self._on_services_checked
+        )
+
+    def _on_services_checked(self, results: list) -> None:
+        self._services_button.setEnabled(True)
+        labels = dict(PROVIDER_CHOICES)
+        parts = []
+        for name, elapsed, problem in results:
+            label = labels.get(name, name).replace(" (нужен ключ)", "")
+            if elapsed is not None:
+                parts.append(f"{label} — {elapsed} мс")
+            else:
+                parts.append(f"{label} — ✕ {problem}")
+        self._services_row.set_subtitle(
+            "\n".join(parts) if parts else "Не удалось проверить"
+        )
+
+    def _on_text_size_changed(self, value: str) -> None:
+        user_settings.set_text_size(int(value))
+        self.text_size_changed.emit(int(value))
+
+    def _on_ui_scale_changed(self, value: str) -> None:
+        user_settings.set_ui_scale(int(value))
+        self.apply_ui_scale(int(value))
+        self.ui_scale_changed.emit(int(value))
+
+    def apply_ui_scale(self, percent: int) -> None:
+        self.setStyleSheet(scaled(MAIN_WINDOW_STYLESHEET, percent))
+
     def _on_ocr_lang_changed(self, value: str) -> None:
         user_settings.set_ocr_language(value)
 
@@ -1071,25 +1243,24 @@ class MainWindow(FramelessResizeMixin, QWidget):
         self._geometry_save.timeout.connect(self._persist_geometry)
 
     def _persist_geometry(self) -> None:
-        store = user_settings.settings()
-        store.setValue(SETTINGS_KEY_MAIN_GEOMETRY, self.saveGeometry())
-        store.sync()
+        if self._placed_rect is None or self.isMinimized():
+            return
+        rect = self.geometry()
+        if rect == self._placed_rect:
+            return
+        save_window_rect(SETTINGS_KEY_MAIN_RECT, self)
+        self._placed_rect = rect
 
     def _restore_geometry(self) -> None:
-        if self._geometry_restored:
+        if self._placed_rect is not None:
             return
-        self._geometry_restored = True
 
-        raw = user_settings.settings().value(SETTINGS_KEY_MAIN_GEOMETRY)
-        if isinstance(raw, QByteArray) and not raw.isEmpty():
-            if self.restoreGeometry(raw) and not self.size().isEmpty():
-                return
-
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            return
-        center = screen.availableGeometry().center()
-        self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+        saved = load_window_rect(SETTINGS_KEY_MAIN_RECT)
+        if saved is not None:
+            apply_window_rect(self, saved)
+        else:
+            center_on_screen(self)
+        self._placed_rect = self.geometry()
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
